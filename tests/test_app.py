@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -26,6 +27,12 @@ from pixi_to_conda_lock import (
 TEST_DIR = Path(__file__).parent
 PIXI_LOCK_PATH = TEST_DIR / "test_data" / "pixi.lock"
 PIXI_LOCK_PYPI_PATH = TEST_DIR / "test_data" / "pixi-pypi.lock"
+# Lock-file format version 7 fixtures (see test_v7_*). These are the version-6
+# fixtures above re-serialized by py-rattler, which writes the current format
+# (v7). v7 hoists a top-level ``platforms:`` section; py-rattler absorbs the
+# change at the parse layer, so conversion output is identical to v6.
+PIXI_LOCK_V7_PATH = TEST_DIR / "test_data" / "pixi.v7.lock"
+PIXI_LOCK_PYPI_V7_PATH = TEST_DIR / "test_data" / "pixi-pypi.v7.lock"
 
 
 @pytest.fixture
@@ -38,6 +45,12 @@ def lock_file() -> LockFile:
 def lock_file_pypi() -> LockFile:
     """Fixture for creating a LockFile instance."""
     return LockFile.from_path(PIXI_LOCK_PYPI_PATH)
+
+
+@pytest.fixture
+def lock_file_v7() -> LockFile:
+    """Fixture for creating a version-7 LockFile instance."""
+    return LockFile.from_path(PIXI_LOCK_V7_PATH)
 
 
 def test_write_yaml_file(tmp_path: Path) -> None:
@@ -167,12 +180,17 @@ def test_main_exception(tmp_path: Path) -> None:
 def test_create_conda_package_entry(lock_file: LockFile) -> None:
     """Test the creation of conda package entries."""
     env = lock_file.environment("default")
-    platform = env.platforms()[0]
+    # py-rattler >=0.24 returns platforms/packages in a non-deterministic order,
+    # so select the platform and package explicitly instead of by index.
+    platform = next(p for p in env.platforms() if str(p) == "osx-64")
     conda_repodata = env.conda_repodata_records_for_platform(platform)
     assert conda_repodata is not None
     repo_mapping = {record.url: record for record in conda_repodata}
-    package = env.packages(platform)[0]
-    assert isinstance(package, CondaLockedPackage)
+    package = next(
+        p
+        for p in env.packages(platform)
+        if isinstance(p, CondaLockedPackage) and "/bzip2-" in p.location
+    )
     result = _create_conda_package_entry(
         package,
         platform,
@@ -371,3 +389,40 @@ def test_convert_env_to_conda_lock_with_pypi(lock_file_pypi: LockFile) -> None:
     _convert_env_to_conda_lock(lock_file_pypi, "default")
     _convert_env_to_conda_lock(lock_file_pypi, "project1")
     _convert_env_to_conda_lock(lock_file_pypi, "project2")
+
+
+@pytest.mark.parametrize("path", [PIXI_LOCK_V7_PATH, PIXI_LOCK_PYPI_V7_PATH])
+def test_v7_fixture_declares_version_7(path: Path) -> None:
+    """Guard against the v7 fixtures silently regressing to an older format."""
+    with open(path) as f:
+        data = yaml.safe_load(f)
+    assert data["version"] == 7  # noqa: PLR2004
+
+
+def test_convert_env_to_conda_lock_v7(lock_file_v7: LockFile) -> None:
+    """A version-7 lock file (unsupported by py-rattler <0.24) converts cleanly."""
+    conda_lock_data = _convert_env_to_conda_lock(lock_file_v7, "default")
+    assert len(conda_lock_data["package"]) == 5  # noqa: PLR2004
+    assert sorted(conda_lock_data["metadata"]["platforms"]) == ["osx-64", "osx-arm64"]
+
+
+@pytest.mark.parametrize(
+    ("v6_path", "v7_path", "env_name"),
+    [
+        (PIXI_LOCK_PATH, PIXI_LOCK_V7_PATH, "default"),
+        (PIXI_LOCK_PATH, PIXI_LOCK_V7_PATH, "project1"),
+        (PIXI_LOCK_PATH, PIXI_LOCK_V7_PATH, "project2"),
+        (PIXI_LOCK_PYPI_PATH, PIXI_LOCK_PYPI_V7_PATH, "default"),
+        (PIXI_LOCK_PYPI_PATH, PIXI_LOCK_PYPI_V7_PATH, "project1"),
+        (PIXI_LOCK_PYPI_PATH, PIXI_LOCK_PYPI_V7_PATH, "project2"),
+    ],
+)
+def test_v7_conversion_matches_v6(v6_path: Path, v7_path: Path, env_name: str) -> None:
+    """A v7 lock converts to the same conda-lock as its v6 twin (modulo ordering)."""
+    v6 = _convert_env_to_conda_lock(LockFile.from_path(v6_path), env_name)
+    v7 = _convert_env_to_conda_lock(LockFile.from_path(v7_path), env_name)
+
+    assert sorted(v6["metadata"]["platforms"]) == sorted(v7["metadata"]["platforms"])
+
+    key = operator.itemgetter("name", "platform", "manager", "version", "url")
+    assert sorted(v6["package"], key=key) == sorted(v7["package"], key=key)

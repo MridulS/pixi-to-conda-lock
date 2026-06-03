@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import operator
 import re
 import sys
 from pathlib import Path
@@ -182,7 +183,10 @@ def _convert_env_to_conda_lock(
     if env is None:
         msg = f"Environment '{env_name}' not found in pixi.lock file"
         raise ValueError(msg)
-    platforms = env.platforms()
+    # py-rattler >=0.24 (required to read lock format v7) iterates platforms and
+    # packages in a non-deterministic order. Sort so the generated conda-lock is
+    # reproducible across runs.
+    platforms = sorted(env.platforms(), key=str)
     channels = [
         {"url": str(c).replace("https://conda.anaconda.org/", ""), "used_env_vars": []}
         for c in env.channels()
@@ -214,6 +218,9 @@ def _convert_env_to_conda_lock(
             has_pypi_packages[platform] = True
             pypi_package_entry = _create_pypi_package_entry(package, platform)
             conda_lock_data["package"].append(pypi_package_entry)
+    conda_lock_data["package"].sort(
+        key=operator.itemgetter("platform", "manager", "name", "version", "url"),
+    )
     _validate_pip_in_conda_packages(has_pypi_packages, has_pip)
     return conda_lock_data
 
